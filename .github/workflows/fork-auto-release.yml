@@ -1,0 +1,487 @@
+---
+name: "Fork Auto Sync & Release"
+
+on:
+  schedule:
+    - cron: '0 4,16 * * *'
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: 'Upstream release tag to sync (blank = latest)'
+        required: false
+        default: ''
+        type: string
+      release_tag_override:
+        description: 'Optional custom release tag (e.g. 2.4.9.1)'
+        required: false
+        default: ''
+        type: string
+      force_release:
+        description: 'Force rebuild and republish even if release already exists'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: fork-auto-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM_REPO: Predidit/Kazumi
+  DANDANAPI_APPID: ${{ secrets.DANDANAPI_APPID }}
+  DANDANAPI_KEY: ${{ secrets.DANDANAPI_KEY }}
+  KAZUMI_APPID: ${{ secrets.KAZUMI_APPID }}
+  KAZUMI_KEY: ${{ secrets.KAZUMI_KEY }}
+
+jobs:
+  check-and-sync:
+    name: "Check upstream & sync fork"
+    runs-on: "ubuntu-latest"
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      build_sha: ${{ steps.sync.outputs.build_sha }}
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Resolve target release & check existing assets
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_TAG="${{ inputs.target_tag }}"
+          if [ -z "$UPSTREAM_TAG" ]; then
+            UPSTREAM_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+          fi
+          if [ -z "$UPSTREAM_TAG" ]; then
+            echo "Failed to resolve upstream release tag" >&2
+            exit 1
+          fi
+
+          OVERRIDE_TAG="${{ inputs.release_tag_override }}"
+          RELEASE_TAG="${OVERRIDE_TAG:-$UPSTREAM_TAG}"
+          FORCE_RELEASE="${{ inputs.force_release }}"
+
+          SHOULD_BUILD="true"
+          if [ "$FORCE_RELEASE" != "true" ]; then
+            if ASSETS_JSON=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name]' 2>/dev/null); then
+              HAS_APK=$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); print("true" if any(x.endswith(".apk") for x in a) else "false")' "$ASSETS_JSON")
+              HAS_ZIP=$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); print("true" if any(x.endswith(".zip") for x in a) else "false")' "$ASSETS_JSON")
+              if [ "$HAS_APK" = "true" ] && [ "$HAS_ZIP" = "true" ]; then
+                echo "Release $RELEASE_TAG already has both APK and ZIP assets; skipping build."
+                SHOULD_BUILD="false"
+              fi
+            fi
+          fi
+
+          {
+            echo "upstream_tag=$UPSTREAM_TAG"
+            echo "release_tag=$RELEASE_TAG"
+            echo "should_build=$SHOULD_BUILD"
+          } >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Sync upstream release onto main
+        id: sync
+        if: ${{ steps.resolve.outputs.should_build == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.resolve.outputs.upstream_tag }}
+          HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          else
+            git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          fi
+
+          git fetch upstream "+refs/tags/${UPSTREAM_TAG}:refs/upstream-tags/${UPSTREAM_TAG}"
+          UPSTREAM_COMMIT=$(git rev-parse "refs/upstream-tags/${UPSTREAM_TAG}^{commit}")
+
+          if ! git merge-base --is-ancestor "$UPSTREAM_COMMIT" HEAD; then
+            ORIG_HEAD=$(git rev-parse HEAD)
+            if ! git merge --no-edit "$UPSTREAM_COMMIT"; then
+              CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+              git merge --abort || true
+              ISSUE_TITLE="Upstream sync conflict: ${UPSTREAM_TAG}"
+              EXISTING_ISSUE=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"${ISSUE_TITLE}\"" --json title --jq ".[] | select(.title == \"${ISSUE_TITLE}\") | .title" || true)
+              if [ -z "$EXISTING_ISSUE" ]; then
+                BODY_FILE=$(mktemp)
+                {
+                  echo "Automatic merge of upstream release \`${UPSTREAM_TAG}\` (\`${UPSTREAM_COMMIT}\`) into \`main\` hit merge conflicts."
+                  echo ""
+                  echo "### Conflicting files"
+                  if [ -n "$CONFLICTS" ]; then
+                    printf '%s\n' "$CONFLICTS" | sed 's/^/- `/' | sed 's/$/`/'
+                  else
+                    echo "- (unable to determine conflicting file list)"
+                  fi
+                  echo ""
+                  echo "Resolve these conflicts on \`main\`, then re-run **Fork Auto Sync & Release**."
+                } > "$BODY_FILE"
+                gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body-file "$BODY_FILE"
+                rm -f "$BODY_FILE"
+              fi
+              exit 1
+            fi
+
+            if [ "$HAS_SYNC_PAT" != "true" ] && [ -n "$(git diff --name-only "$ORIG_HEAD" HEAD -- .github/workflows)" ]; then
+              echo "Preserving fork .github/workflows because SYNC_PAT secret is not configured"
+              git rm -rf --ignore-unmatch .github/workflows
+              git checkout "$ORIG_HEAD" -- .github/workflows
+              git commit --amend --no-edit
+            fi
+
+            git push origin HEAD:main
+          else
+            echo "main already contains upstream tag ${UPSTREAM_TAG} (${UPSTREAM_COMMIT})"
+          fi
+
+          echo "build_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+  flutter-test:
+    name: "Flutter test"
+    needs: [check-and-sync]
+    if: ${{ needs.check-and-sync.outputs.should_build == 'true' }}
+    runs-on: "ubuntu-latest"
+    permissions:
+      contents: read
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-and-sync.outputs.build_sha }}
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2.16.0
+        with:
+          channel: stable
+      - name: Get Flutter dependencies
+        run: flutter pub get
+        shell: bash
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++
+        shell: bash
+      - name: Run Flutter tests
+        run: flutter test
+        shell: bash
+
+  flutter-analyze:
+    name: "Flutter analyze"
+    needs: [check-and-sync]
+    if: ${{ needs.check-and-sync.outputs.should_build == 'true' }}
+    runs-on: "ubuntu-latest"
+    permissions:
+      contents: read
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-and-sync.outputs.build_sha }}
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2.16.0
+        with:
+          channel: stable
+      - name: Get Flutter dependencies
+        run: flutter pub get
+        shell: bash
+      - name: Analyze Flutter project
+        run: flutter analyze --no-fatal-infos --fatal-warnings
+        shell: bash
+
+  build-android:
+    name: "Build & sign Android APK"
+    needs: [check-and-sync, flutter-test, flutter-analyze]
+    runs-on: "ubuntu-latest"
+    permissions:
+      contents: read
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-and-sync.outputs.build_sha }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libgtk-3-dev ninja-build libayatana-appindicator3-dev libasound2-dev
+        shell: bash
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2.16.0
+        id: flutter-action
+        with:
+          channel: stable
+      - name: Get Flutter dependencies
+        run: flutter pub get
+        shell: bash
+      - name: Remove build id
+        run: sed -i -e 's/-Wl,/-Wl,--build-id=none,/' ${{ steps.flutter-action.outputs.PUB-CACHE-PATH }}/hosted/pub.dev/jni-*/src/CMakeLists.txt
+        shell: bash
+      - name: Build Flutter for Android
+        env:
+          RELEASE_TAG: ${{ needs.check-and-sync.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          PUBSPEC_VER=$(grep '^version:' pubspec.yaml | head -n1 | awk '{print $2}')
+          CLEAN_TAG="${RELEASE_TAG#v}"
+          CLEAN_TAG="${CLEAN_TAG#V}"
+          CLEAN_TAG="${CLEAN_TAG%%+*}"
+          CLEAN_TAG="${CLEAN_TAG%%-*}"
+          BUILD_ARGS=(--split-per-abi --build-name="$CLEAN_TAG")
+          if [[ "$PUBSPEC_VER" == *"+"* ]]; then
+            BUILD_ARGS+=(--build-number="${PUBSPEC_VER#*+}")
+          fi
+          flutter build apk "${BUILD_ARGS[@]}" \
+            --dart-define=DANDANAPI_APPID="$DANDANAPI_APPID" \
+            --dart-define=DANDANAPI_KEY="$DANDANAPI_KEY" \
+            --dart-define=KAZUMI_APPID="$KAZUMI_APPID" \
+            --dart-define=KAZUMI_KEY="$KAZUMI_KEY"
+        shell: bash
+      - name: Align, sign & verify Android APK
+        env:
+          RELEASE_TAG: ${{ needs.check-and-sync.outputs.release_tag }}
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          OUT_APK="Kazumi_android_${RELEASE_TAG}.apk"
+          RAW_APK="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+          if [ -n "$SIGNING_KEY_BASE64" ]; then
+            SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            BUILD_TOOLS_DIR=$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$BUILD_TOOLS_DIR" ]; then
+              echo "Android build-tools not found under $SDK_ROOT" >&2
+              exit 1
+            fi
+            echo "$SIGNING_KEY_BASE64" | tr -d '\r\n ' | base64 -d > release-keystore.jks
+            "$BUILD_TOOLS_DIR/zipalign" -p -f -v 4 "$RAW_APK" aligned.apk
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks release-keystore.jks \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEY_STORE_PASSWORD \
+              --key-pass env:KEY_STORE_PASSWORD \
+              --out "$OUT_APK" \
+              aligned.apk
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$OUT_APK"
+            rm -f release-keystore.jks aligned.apk
+          else
+            echo "::warning::SIGNING_KEY_BASE64 secret is not set; packaging unsigned/debug-signed APK."
+            cp "$RAW_APK" "$OUT_APK"
+          fi
+        shell: bash
+      - name: Upload android outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android_outputs
+          path: Kazumi_android_*.apk
+
+  build-windows:
+    name: "Build Windows portable ZIP"
+    needs: [check-and-sync, flutter-test, flutter-analyze]
+    runs-on: "windows-latest"
+    permissions:
+      contents: read
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-and-sync.outputs.build_sha }}
+      - name: Enable Git longpaths
+        run: git config --system core.longpaths true
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2.16.0
+        with:
+          channel: stable
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '18'
+      - name: Get Flutter dependencies
+        run: flutter pub get
+      - name: Build Flutter for Windows
+        env:
+          RELEASE_TAG: ${{ needs.check-and-sync.outputs.release_tag }}
+        run: |
+          $pubspecLine = (Get-Content pubspec.yaml | Where-Object { $_ -match '^version:' } | Select-Object -First 1)
+          $pubspecVer = ($pubspecLine -replace '^version:\s*', '').Trim()
+          $cleanTag = $env:RELEASE_TAG.Trim()
+          if ($cleanTag.StartsWith('v') -or $cleanTag.StartsWith('V')) { $cleanTag = $cleanTag.Substring(1) }
+          $cleanTag = ($cleanTag -split '[+-]', 2)[0]
+          $buildArgs = @("build", "windows", "--build-name=$cleanTag")
+          if ($pubspecVer -match '\+([0-9]+)') {
+            $buildArgs += "--build-number=$($Matches[1])"
+          }
+          $buildArgs += @(
+            "--dart-define=DANDANAPI_APPID=$env:DANDANAPI_APPID",
+            "--dart-define=DANDANAPI_KEY=$env:DANDANAPI_KEY",
+            "--dart-define=KAZUMI_APPID=$env:KAZUMI_APPID",
+            "--dart-define=KAZUMI_KEY=$env:KAZUMI_KEY"
+          )
+          & flutter @buildArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate and package Windows build
+        env:
+          RELEASE_TAG: ${{ needs.check-and-sync.outputs.release_tag }}
+        run: |
+          $releaseDir = "build/windows/x64/runner/Release"
+          foreach ($rel in @("kazumi.exe", "data/app.so", "flutter_windows.dll", "ech_http.dll")) {
+            $p = Join-Path $releaseDir $rel
+            if (-not (Test-Path -LiteralPath $p) -or (Get-Item -LiteralPath $p).Length -le 0) {
+              throw "Missing or empty Windows build artifact file: $p"
+            }
+          }
+          Compress-Archive -Path "$releaseDir/*" -DestinationPath "Kazumi_windows_$($env:RELEASE_TAG).zip" -Force
+      - name: Upload windows outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows_outputs
+          path: Kazumi_windows_*.zip
+
+  publish-release:
+    name: "Publish GitHub Release & metadata"
+    needs: [check-and-sync, build-android, build-windows]
+    runs-on: "ubuntu-latest"
+    permissions:
+      contents: write
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-and-sync.outputs.build_sha }}
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download Android build
+        uses: actions/download-artifact@v4
+        with:
+          name: android_outputs
+          path: release_assets
+      - name: Download Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: windows_outputs
+          path: release_assets
+      - name: Publish Release & push release-meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ needs.check-and-sync.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.check-and-sync.outputs.release_tag }}
+          BUILD_SHA: ${{ needs.check-and-sync.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          APK_FILE=$(ls release_assets/Kazumi_android_*.apk | head -n 1)
+          ZIP_FILE=$(ls release_assets/Kazumi_windows_*.zip | head -n 1)
+          if [ ! -s "$APK_FILE" ] || [ ! -s "$ZIP_FILE" ]; then
+            echo "Missing built release assets" >&2
+            exit 1
+          fi
+
+          UPSTREAM_BODY=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${UPSTREAM_TAG}" --jq '.body // ""' 2>/dev/null || true)
+          cat > /tmp/release_notes.md <<EOF
+          ## Kazumi ${RELEASE_TAG} (Tokusatsu Fork 自动构建版)
+
+          ### 个人修改保留特性
+          - 支持 Bangumi \`type: 6\` 三次元（特摄）关键词直搜、条目类型筛选与关联条目兼容
+          - 未注入官方镜像密钥时自动回退 ECH 直连，镜像 401/403/404 自动容错重试
+          - 内置个人 Fork 自动更新源（支持镜像加速与 SHA256 校验；Windows 便携版支持一键自更新替换）
+          - Android APK 使用固定个人签名证书构建，后续版本支持应用内直接覆盖升级
+
+          ---
+
+          ### 上游 ${UPSTREAM_TAG} 更新日志
+          ${UPSTREAM_BODY}
+          EOF
+
+          RELEASE_TITLE="Kazumi ${RELEASE_TAG} (Tokusatsu Fork)"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$APK_FILE" "$ZIP_FILE" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TITLE" \
+              --notes-file /tmp/release_notes.md \
+              --latest
+          else
+            gh release create "$RELEASE_TAG" "$APK_FILE" "$ZIP_FILE" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$BUILD_SHA" \
+              --title "$RELEASE_TITLE" \
+              --notes-file /tmp/release_notes.md \
+              --latest
+          fi
+
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,publishedAt,name,body > /tmp/gh_release.json
+          APK_SHA=$(sha256sum "$APK_FILE" | awk '{print $1}')
+          ZIP_SHA=$(sha256sum "$ZIP_FILE" | awk '{print $1}')
+          export APK_NAME=$(basename "$APK_FILE")
+          export ZIP_NAME=$(basename "$ZIP_FILE")
+          export APK_SHA ZIP_SHA
+
+          python3 - <<'PYEOF'
+          import json, os
+
+          with open('/tmp/gh_release.json', 'r', encoding='utf-8') as f:
+              rel = json.load(f)
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = os.environ['RELEASE_TAG']
+          apk_name = os.environ['APK_NAME']
+          zip_name = os.environ['ZIP_NAME']
+          apk_url = f"https://github.com/{repo}/releases/download/{tag}/{apk_name}"
+          zip_url = f"https://github.com/{repo}/releases/download/{tag}/{zip_name}"
+
+          meta = {
+              "tag_name": tag,
+              "name": rel.get("name") or f"Kazumi {tag} (Tokusatsu Fork)",
+              "body": rel.get("body") or "",
+              "html_url": rel.get("url") or f"https://github.com/{repo}/releases/tag/{tag}",
+              "published_at": rel.get("publishedAt") or "",
+              "assets": [
+                  {
+                      "name": apk_name,
+                      "browser_download_url": apk_url,
+                      "mirror_download_url": f"https://gh-proxy.org/{apk_url}",
+                      "digest": f"sha256:{os.environ['APK_SHA']}",
+                  },
+                  {
+                      "name": zip_name,
+                      "browser_download_url": zip_url,
+                      "mirror_download_url": f"https://gh-proxy.org/{zip_url}",
+                      "digest": f"sha256:{os.environ['ZIP_SHA']}",
+                  },
+              ],
+          }
+
+          with open('/tmp/latest.json', 'w', encoding='utf-8') as f:
+              json.dump(meta, f, ensure_ascii=False, indent=2)
+              f.write('\n')
+          PYEOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan release-meta
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/latest.json latest.json
+          git add latest.json
+          git commit -m "chore: update release metadata for ${RELEASE_TAG}"
+          git push -f origin release-meta
+        shell: bash
