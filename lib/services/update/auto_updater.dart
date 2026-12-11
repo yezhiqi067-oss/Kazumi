@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -8,8 +7,10 @@ import 'package:kazumi/request/clients/download_http_client.dart';
 import 'package:kazumi/request/config/api_endpoints.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:kazumi/services/platform/app_exit.dart';
+import 'package:kazumi/services/update/fork_update_config.dart';
 import 'package:kazumi/services/update/update_download_source.dart';
 import 'package:kazumi/services/update/update_downloader.dart';
+import 'package:kazumi/services/update/windows_portable_updater.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
@@ -134,11 +135,19 @@ class AutoUpdater {
         throw Exception('无效的响应数据');
       }
 
-      final remoteVersion = data['tag_name'] as String;
-      final currentVersion = ApiEndpoints.version;
+      final remoteVersion = normalizeReleaseVersionTag(
+        data['tag_name'] as String,
+      );
+      final currentVersion = normalizeReleaseVersionTag(ApiEndpoints.version);
 
       if (needUpdate(currentVersion, remoteVersion)) {
-        final availableTypes = _detectAvailableInstallationTypes();
+        final assets = data['assets'] is List
+            ? data['assets'] as List<dynamic>
+            : const <dynamic>[];
+        final availableTypes = resolveAvailableInstallationTypes(
+          _detectAvailableInstallationTypes(),
+          (type) => getUpdateAssetForType(assets, type) != null,
+        );
 
         return UpdateInfo(
           version: remoteVersion,
@@ -148,7 +157,7 @@ class AutoUpdater {
           publishedAt: data['published_at'] ?? '',
           installationType: availableTypes.first,
           availableInstallationTypes: availableTypes,
-          assets: data['assets'] ?? [],
+          assets: assets,
         );
       }
 
@@ -159,13 +168,11 @@ class AutoUpdater {
     }
   }
 
-  Future<Map<String, dynamic>> _latestRelease() async {
-    final raw = await _downloadClient.getPlain(ApiEndpoints.latestAppMirror);
-    final data = json.decode(raw);
-    if (data is! Map) {
-      throw Exception('Invalid update response');
-    }
-    return Map<String, dynamic>.from(data);
+  Future<Map<String, dynamic>> _latestRelease() {
+    return fetchForkLatestRelease(
+      getPlain: (url, {headers = const {}}) =>
+          _downloadClient.getPlain(url, headers: headers),
+    );
   }
 
   Future<void> autoCheckForUpdates() async {
@@ -221,7 +228,7 @@ class AutoUpdater {
       if (!selectedType.downloadsInApp) {
         String releaseUrl = updateInfo.releaseNotes;
         if (releaseUrl.isEmpty) {
-          releaseUrl = ApiEndpoints.latestApp;
+          releaseUrl = ForkUpdateConfig.latestReleasePageUrl;
         }
         launchUrl(Uri.parse(releaseUrl), mode: LaunchMode.externalApplication);
         return;
@@ -438,7 +445,13 @@ class AutoUpdater {
             throw 'Could not launch $fileUri';
           }
         } else {
-          await Process.start('explorer.exe', [filePath], runInShell: true);
+          final launched = await launchWindowsPortableSelfUpdate(filePath);
+          if (!launched) {
+            KazumiDialog.showToast(
+              message: '当前安装目录无法自动写入，已打开更新包供手动替换',
+            );
+            await Process.start('explorer.exe', [filePath], runInShell: true);
+          }
         }
         await Future.delayed(const Duration(seconds: 1));
         await AppExit.quit();
