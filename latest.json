@@ -1,0 +1,21 @@
+{
+  "tag_name": "2.4.9",
+  "name": "Kazumi 2.4.9 (Tokusatsu Fork)",
+  "body": "## Kazumi 2.4.9 (Tokusatsu Fork 自动构建版)\n\n### 个人修改保留特性\n- 支持 Bangumi `type: 6` 三次元（特摄）关键词直搜、条目类型筛选与关联条目兼容\n- 未注入官方镜像密钥时自动回退 ECH 直连，镜像 401/403/404 自动容错重试\n- 内置个人 Fork 自动更新源（支持镜像加速与 SHA256 校验；Windows 便携版支持一键自更新替换）\n- Android APK 使用固定个人签名证书构建，后续版本支持应用内直接覆盖升级\n\n---\n\n### 上游 2.4.9 更新日志\n- 新增 android 平台计算着色器支持以加速超分辨率计算\r\n- 优化视频解析器\n",
+  "html_url": "https://github.com/yezhiqi067-oss/Kazumi/releases/tag/2.4.9",
+  "published_at": "2026-12-11T15:59:18Z",
+  "assets": [
+    {
+      "name": "Kazumi_android_2.4.9.apk",
+      "browser_download_url": "https://github.com/yezhiqi067-oss/Kazumi/releases/download/2.4.9/Kazumi_android_2.4.9.apk",
+      "mirror_download_url": "https://gh-proxy.org/https://github.com/yezhiqi067-oss/Kazumi/releases/download/2.4.9/Kazumi_android_2.4.9.apk",
+      "digest": "sha256:10c97ac4afedfd117e9107f33b5b2326e0248b4d07b1823bb8c4c3dc1e672388"
+    },
+    {
+      "name": "Kazumi_windows_2.4.9.zip",
+      "browser_download_url": "https://github.com/yezhiqi067-oss/Kazumi/releases/download/2.4.9/Kazumi_windows_2.4.9.zip",
+      "mirror_download_url": "https://gh-proxy.org/https://github.com/yezhiqi067-oss/Kazumi/releases/download/2.4.9/Kazumi_windows_2.4.9.zip",
+      "digest": "sha256:5e6109c405ee7e7cef842000a1f20122115e3eab8b96fb02402b946f1c47279c"
+    }
+  ]
+}
