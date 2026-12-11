@@ -309,6 +309,41 @@ jobs:
           ref: ${{ needs.check-and-sync.outputs.build_sha }}
       - name: Enable Git longpaths
         run: git config --system core.longpaths true
+      - name: Ensure unzip is available
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            if command -v choco >/dev/null 2>&1; then
+              choco install unzip -y --no-progress || true
+            fi
+          fi
+          if ! command -v unzip >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            cat > "$RUNNER_TEMP/bin/unzip" <<'EOF'
+          #!/bin/bash
+          set -e
+          DEST="."
+          ARCHIVE=""
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -q|-o|-n|-j|-L) shift ;;
+              -d) DEST="$2"; shift 2 ;;
+              -*) shift ;;
+              *) ARCHIVE="$1"; shift ;;
+            esac
+          done
+          mkdir -p "$DEST"
+          WIN_ZIP=$(cygpath -w "$ARCHIVE")
+          WIN_DEST=$(cygpath -w "$DEST")
+          if [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+            "/c/Program Files/7-Zip/7z.exe" x -y "-o$WIN_DEST" "$WIN_ZIP" >/dev/null
+          else
+            powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$WIN_ZIP' -DestinationPath '$WIN_DEST' -Force"
+          fi
+          EOF
+            chmod +x "$RUNNER_TEMP/bin/unzip"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
       - name: Set up Flutter
         uses: subosito/flutter-action@v2.16.0
         with:
